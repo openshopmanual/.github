@@ -1,0 +1,4 @@
+[submodule "infra/state"]
+	path = infra/state
+	url = ../infra-state.git
+	branch = main

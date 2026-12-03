@@ -1,3 +1,5 @@
+<img src="logo.svg" width="72" height="72" alt="" align="left">
+
 ## Open Shop Manual
 
 A repair manual for real cars that anyone can read and anyone can improve: step-by-step
