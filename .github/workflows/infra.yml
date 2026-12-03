@@ -1,0 +1,241 @@
+# The openshopmanual organization as code (infra/, Pulumi). See infra/README.md.
+#
+#   Pull request  → check: validate org.yaml, type-check, test the program, parse the issue forms
+#                 → preview: what would change on GitHub, as a PR comment and job summary
+#   Push to main  → apply (when infra/ or this file changed)
+#   Every Monday  → drift check: fails if GitHub no longer matches org.yaml
+#   Run by hand   → preview, up, or import-existing (adopt what already exists into the state)
+#
+# Pulumi's state is the private repository mounted at infra/state (a submodule following main),
+# used as a DIY backend. Every job reads it with STATE_READ_KEY, a read-only deploy key that
+# Pulumi itself manages; until the first apply creates it, the App's token is used instead.
+# Only the apply job, in the "organization" environment (main only), pushes state back. It then
+# tags the commit it applied and the state it produced with the same name, like apply-17 in
+# both repositories, so the two stay visibly in step (a ruleset keeps those tags fixed).
+#
+# Credentials: two GitHub Apps installed on the organization, read-only for previews
+# (vars.INFRA_READ_APP_CLIENT_ID, secrets.INFRA_READ_APP_PRIVATE_KEY) and admin for applies
+# (vars.ORG_ADMIN_APP_CLIENT_ID, and ORG_ADMIN_APP_PRIVATE_KEY as a secret of the
+# "organization" environment), plus secrets.PULUMI_CONFIG_PASSPHRASE. Until they're set, only
+# the check job runs.
+name: Infrastructure
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths: [infra/**, .github/workflows/infra.yml, .gitmodules]
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to run against the organization
+        type: choice
+        options: [preview, up, import-existing]
+        default: preview
+
+permissions:
+  contents: read
+
+env:
+  STACK: prod
+  STATE_REPOSITORY: infra-state
+  PULUMI_BACKEND_URL: file://${{ github.workspace }}/infra/state
+  # Git history already keeps every version of the state.
+  PULUMI_DIY_BACKEND_DISABLE_CHECKPOINT_BACKUPS: "true"
+  PULUMI_SKIP_UPDATE_CHECK: "true"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci
+      - name: Validate org.yaml
+        run: npm run validate
+      - name: Type check
+        run: npm run typecheck
+      - name: Test the program (mocked, no credentials)
+        run: npm test
+      - name: Issue forms parse
+        run: |
+          node -e '
+            const { parse } = require("yaml"); const fs = require("fs");
+            for (const f of fs.readdirSync("../ISSUE_TEMPLATE")) { parse(fs.readFileSync("../ISSUE_TEMPLATE/" + f, "utf8")); console.log("ok", f); }'
+
+  preview:
+    needs: check
+    # Skipped until the read-only App exists, and for pull requests from forks (no secrets).
+    if: >-
+      vars.INFRA_READ_APP_CLIENT_ID != '' &&
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch' && inputs.action == 'preview')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # the preview comment
+    concurrency:
+      group: pulumi-preview-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.INFRA_READ_APP_CLIENT_ID }}
+          private-key: ${{ secrets.INFRA_READ_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - name: Check out the state (infra/state)
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/${{ env.STATE_REPOSITORY }}
+          path: infra/state
+          ref: main
+          ssh-key: ${{ secrets.STATE_READ_KEY }}
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci
+        working-directory: infra
+      - name: Preview
+        uses: pulumi/actions@v7
+        with:
+          command: preview
+          stack-name: ${{ env.STACK }}
+          work-dir: infra
+          cloud-url: ${{ env.PULUMI_BACKEND_URL }}
+          refresh: true
+          diff: true
+          comment-on-pr: true
+          edit-pr-comment: true
+          comment-on-summary: true
+          # On the weekly run, any difference means someone changed the organization by hand.
+          expect-no-changes: ${{ github.event_name == 'schedule' }}
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+
+  apply:
+    needs: check
+    if: >-
+      vars.ORG_ADMIN_APP_CLIENT_ID != '' &&
+      (github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch' && (inputs.action == 'up' || inputs.action == 'import-existing'))
+    runs-on: ubuntu-latest
+    # Holds the admin App's key; only main may use it. Add required reviewers to approve each
+    # apply by hand.
+    environment: organization
+    concurrency:
+      group: pulumi-state
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.ORG_ADMIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ORG_ADMIN_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - name: Check out the state (infra/state)
+        id: state
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/${{ env.STATE_REPOSITORY }}
+          path: infra/state
+          ref: main
+          ssh-key: ${{ secrets.STATE_READ_KEY }}
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci
+        working-directory: infra
+      - name: Install Pulumi
+        uses: pulumi/actions@v7
+      - name: Import existing resources
+        id: import
+        if: inputs.action == 'import-existing'
+        working-directory: infra
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+        run: |
+          pulumi login "$PULUMI_BACKEND_URL"
+          pulumi stack select --create "$STACK"
+          npm run --silent import-plan > import.json
+          pulumi import --file import.json --yes --generate-code=false --protect=false
+      - name: Apply
+        id: apply
+        if: inputs.action != 'import-existing'
+        uses: pulumi/actions@v7
+        with:
+          command: up
+          stack-name: ${{ env.STACK }}
+          work-dir: infra
+          cloud-url: ${{ env.PULUMI_BACKEND_URL }}
+          refresh: true
+          diff: true
+          comment-on-summary: true
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+      # Also after a failed apply: Pulumi records each change as it makes it, and the state
+      # must match what happened on GitHub.
+      - name: Save the state
+        id: save
+        if: always() && steps.state.outcome == 'success'
+        working-directory: infra/state
+        env:
+          TOKEN: ${{ steps.app.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SOURCE: ${{ github.repository }}@${{ github.sha }}
+          ACTION: ${{ inputs.action || 'up' }}
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo "The state didn't change."; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "State after $ACTION from $SOURCE" -m "$RUN_URL"
+          git push "https://x-access-token:${TOKEN}@github.com/${OWNER}/${STATE_REPOSITORY}.git" HEAD:main
+      # Only after a successful import or apply: a tag says "this commit is what's on GitHub".
+      - name: Tag the applied commit and its state
+        if: steps.save.outcome == 'success' && (steps.apply.outcome == 'success' || steps.import.outcome == 'success')
+        env:
+          TOKEN: ${{ steps.app.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          PREFIX: ${{ inputs.action == 'import-existing' && 'import' || 'apply' }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          tag="$PREFIX-$RUN_NUMBER"; [ "$RUN_ATTEMPT" = 1 ] || tag="$tag.$RUN_ATTEMPT"
+          state_sha=$(git -C infra/state rev-parse HEAD)
+          as_bot=(-c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com")
+          git -C infra/state "${as_bot[@]}" tag -a "$tag" -m "State after $tag of $GITHUB_REPOSITORY@$GITHUB_SHA" -m "$RUN_URL"
+          git -C infra/state push -q "https://x-access-token:${TOKEN}@github.com/${OWNER}/${STATE_REPOSITORY}.git" "refs/tags/$tag"
+          git "${as_bot[@]}" tag -a "$tag" -m "Applied to the organization ($tag); state: $OWNER/$STATE_REPOSITORY@$state_sha" -m "$RUN_URL"
+          git push -q "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag"
+          {
+            echo "### $tag"
+            echo "| Repository | Commit |"
+            echo "| --- | --- |"
+            echo "| [$GITHUB_REPOSITORY](https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag) | \`${GITHUB_SHA:0:7}\` |"
+            echo "| [$OWNER/$STATE_REPOSITORY](https://github.com/$OWNER/$STATE_REPOSITORY/releases/tag/$tag) | \`${state_sha:0:7}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
