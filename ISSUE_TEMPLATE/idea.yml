@@ -1,0 +1,17 @@
+name: Suggest an idea
+description: A feature, a new kind of content, or a new project for the organization.
+title: "[Idea] "
+labels: [idea]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: What it is, and who it helps.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why?
+      description: The problem it solves, or what you'd do with it.

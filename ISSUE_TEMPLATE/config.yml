@@ -1,0 +1,10 @@
+# Default issue forms for repositories in the organization that have none of their own.
+# cardata has its own (spec, photo, dead link…), wired to the site's "add it" links.
+blank_issues_enabled: true
+contact_links:
+  - name: Add to or fix the manual
+    url: https://openshopmanual.github.io/cardata/contribute/
+    about: Specs, photos, procedures, trouble codes, corrections and dead links all start from the site.
+  - name: Security problem
+    url: https://github.com/openshopmanual/.github/blob/main/SECURITY.md
+    about: Report vulnerabilities privately, not in a public issue.
