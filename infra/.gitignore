@@ -1,0 +1,5 @@
+node_modules/
+bin/
+import.json
+Pulumi.*.yaml
+!Pulumi.prod.yaml

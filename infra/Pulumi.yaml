@@ -1,0 +1,6 @@
+name: openshopmanual-github
+description: The openshopmanual GitHub organization and its repositories (desired state in org.yaml)
+runtime:
+  name: nodejs
+  options:
+    packagemanager: npm
